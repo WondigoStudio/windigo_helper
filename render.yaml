@@ -1,0 +1,19 @@
+# Blueprint для Render. Необязателен: всё то же можно настроить кнопками в панели.
+services:
+  - type: worker            # бот работает через polling, входящих запросов у него нет
+    name: windigo-itogi-bot
+    runtime: python
+    plan: starter           # платный; бесплатных Background Worker у Render нет
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false         # значение вводится в панели Render, в репозиторий не попадает
+      - key: CHANNEL_USERNAME
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: EXCLUDE_IDS
+        sync: false
+      - key: YEAR
+        value: "2026"
