@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+from html import escape
 from pathlib import Path
 
 from aiohttp import web
@@ -11,7 +12,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, InlineKeyboardButton,
+from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile, CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
 import cards
@@ -178,6 +179,13 @@ async def build_top(bot, data, kind, username, private):
     return BufferedInputFile(image, f"top_{kind}.png"), caption
 
 
+async def channel_image(bot, data, username):
+    """PNG-карточка канала."""
+    chats = [int(f"-100{data.channel['id']}")] + ([f"@{username}"] if username else [])
+    avatar = await get_avatar(bot, "channel", chat_ids=chats)
+    return await asyncio.to_thread(cards.channel_card, data.channel, data.year, avatar)
+
+
 def keyboard(sections, prefix, active, suffix=""):
     buttons = [InlineKeyboardButton(text=("• " if key == active else "") + name,
                                     callback_data=f"{prefix}:{key}{suffix}")
@@ -238,24 +246,37 @@ def make_router(data, username="", admins=()):
     @router.message(CommandStart())
     @router.message(Command("help"))
     async def start(message: Message):
-        await message.answer(
-            f"Привет! Я собираю итоги {data.year} года.\n\n"
-            "/itogi: твои личные итоги\n"
-            "/channel: подробная статистика канала\n"
-            "/top: топы по постам, реакциям и сообщениям")
+        text = f"Привет! Я собираю итоги {data.year} года.\n\n/itogi: твои личные итоги"
+        if str(message.from_user.id) in admins:
+            text += ("\n\nДля админа:\n"
+                     "/post: пост с итогами для канала (превью и кнопка публикации)\n"
+                     "/channel: подробная статистика канала\n"
+                     "/top: топы по постам, реакциям и сообщениям")
+        await message.answer(text)
 
     @router.message(Command("itogi", "итоги"))
     async def itogi(message: Message, command: CommandObject):
         await personal(message, command.args)
 
+    async def admin_private(message: Message):
+        """/channel, /top и /post: только админ и только в личке (кнопки в группе нажимал бы кто угодно)."""
+        if str(message.from_user.id) not in admins:
+            if message.chat.type == "private":
+                await message.answer("Эта команда только для админа. Свои итоги: /itogi")
+            return False
+        if message.chat.type != "private":
+            await message.reply("Эта команда работает только в личке с ботом.")
+            return False
+        return True
+
     @router.message(Command("channel", "канал"))
     async def channel(message: Message):
+        if not await admin_private(message):
+            return
         if not data.channel:
             await message.answer("Статистика канала пока не готова: не загружен экспорт.")
             return
-        chats = [int(f"-100{data.channel['id']}")] + ([f"@{username}"] if username else [])
-        avatar = await get_avatar(message.bot, "channel", chat_ids=chats)
-        image = await asyncio.to_thread(cards.channel_card, data.channel, data.year, avatar)
+        image = await channel_image(message.bot, data, username)
         await message.answer_photo(
             BufferedInputFile(image, "channel.png"),
             caption=texts.channel_section(data.channel, "overview", data.year, username),
@@ -263,6 +284,9 @@ def make_router(data, username="", admins=()):
 
     @router.callback_query(F.data.startswith("ch:"))
     async def section(query: CallbackQuery):
+        if str(query.from_user.id) not in admins:
+            await query.answer("Только для админа", show_alert=True)
+            return
         key = query.data[3:]
         if data.channel and key in SECTIONS and isinstance(query.message, Message):
             await switch(query, texts.channel_section(data.channel, key, data.year, username),
@@ -281,6 +305,8 @@ def make_router(data, username="", admins=()):
 
     @router.message(Command("top", "топ"))
     async def top(message: Message):
+        if not await admin_private(message):
+            return
         available = top_available(data)
         if not available:
             await message.answer("Топы пока не готовы: не загружены экспорты.")
@@ -291,6 +317,9 @@ def make_router(data, username="", admins=()):
 
     @router.callback_query(F.data.startswith("top:"))
     async def top_switch(query: CallbackQuery):
+        if str(query.from_user.id) not in admins:
+            await query.answer("Только для админа", show_alert=True)
+            return
         kind = query.data[4:]
         if not isinstance(query.message, Message) or kind not in TOPS:
             await query.answer()
@@ -306,6 +335,85 @@ def make_router(data, username="", admins=()):
         except TelegramBadRequest as error:
             if "not modified" not in str(error):
                 raise
+
+    # ---------- пост для канала: один альбом, превью и публикация по кнопке ----------
+    pending = {}  # ID админа -> (картинки, подпись) ровно того, что показано в превью
+
+    def post_targets():
+        env = os.getenv("POST_CHAT_ID", "").strip()
+        if env:
+            return [int(env) if env.lstrip("-").isdigit() else env]
+        return ([int(f"-100{data.channel['id']}")] if data.channel else []) + ([f"@{username}"] if username else [])
+
+    async def send_post(bot, chat_id, images, caption):
+        files = [BufferedInputFile(img, f"itogi_{i + 1}.png") for i, img in enumerate(images)]
+        if len(files) == 1:
+            return [await bot.send_photo(chat_id, files[0], caption=caption)]
+        # подпись у первой картинки: Telegram показывает её как подпись ко всему альбому
+        return await bot.send_media_group(chat_id, [
+            InputMediaPhoto(media=f, caption=caption if i == 0 else None) for i, f in enumerate(files)])
+
+    @router.message(Command("post", "пост"))
+    async def post(message: Message):
+        if not await admin_private(message):
+            return
+        if not (data.channel or data.summary):
+            await message.answer("Нечего публиковать: не загружены экспорты.")
+            return
+        wait = await message.answer("Собираю пост, пара секунд…")
+        bot = message.bot
+        images = []
+        if data.channel:
+            images.append(await channel_image(bot, data, username))
+        for kind in top_available(data):
+            photo, _ = await build_top(bot, data, kind, username, False)
+            images.append(photo.data)
+        me = await bot.me()
+        # звёздочка-невидимка после @, чтобы подпись в канале никого не пинговала
+        caption = texts.post_caption(data.channel, data.summary, data.year, username,
+                                     me.username).replace("@", "@\u2060")
+        pending[message.from_user.id] = (images, caption)
+        await send_post(bot, message.chat.id, images, caption)
+        await wait.delete()
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📣 Опубликовать в канал", callback_data="post:go"),
+            InlineKeyboardButton(text="Отмена", callback_data="post:no")]])
+        await message.answer("Так пост будет выглядеть в канале. Публикуем?", reply_markup=markup)
+
+    @router.callback_query(F.data.startswith("post:"))
+    async def post_confirm(query: CallbackQuery):
+        if str(query.from_user.id) not in admins:
+            await query.answer("Только для админа", show_alert=True)
+            return
+        if not isinstance(query.message, Message):
+            await query.answer()
+            return
+        if query.data == "post:no":
+            pending.pop(query.from_user.id, None)
+            await query.message.edit_text("Отменено. Новый пост: /post")
+            await query.answer()
+            return
+        ready = pending.pop(query.from_user.id, None)  # сразу убираем: второй клик не опубликует дубль
+        if not ready:
+            await query.answer("Превью устарело, вызови /post заново.", show_alert=True)
+            return
+        await query.answer()
+        sent, error = None, None
+        for chat_id in post_targets():
+            try:
+                sent = await send_post(query.bot, chat_id, *ready)
+                break
+            except TelegramAPIError as err:
+                error = err
+        if not sent:
+            pending[query.from_user.id] = ready  # можно нажать ещё раз после исправления
+            reason = escape(str(error)) if error else "не задан канал: впишите POST_CHAT_ID или CHANNEL_USERNAME в .env"
+            await query.message.edit_text(
+                f"Не получилось опубликовать: {reason}\n\nБот должен быть админом канала с правом "
+                "публиковать сообщения.", reply_markup=query.message.reply_markup)
+            return
+        where = f' <a href="https://t.me/{username}/{sent[0].message_id}">Открыть пост</a>' if username else ""
+        await query.message.edit_text("✅ Опубликовано." + where, disable_web_page_preview=True)
 
     return router
 
@@ -344,11 +452,17 @@ async def main():
     dp = Dispatcher()
     admins = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
     dp.include_router(make_router(data, os.getenv("CHANNEL_USERNAME", "").lstrip("@"), admins))
-    await bot.set_my_commands([
-        BotCommand(command="itogi", description="Мои итоги года"),
-        BotCommand(command="channel", description="Статистика канала"),
-        BotCommand(command="top", description="Топы года"),
-    ])
+    await bot.set_my_commands([BotCommand(command="itogi", description="Мои итоги года")])
+    for admin in admins:  # админам в меню показываем все команды
+        try:
+            await bot.set_my_commands([
+                BotCommand(command="itogi", description="Мои итоги года"),
+                BotCommand(command="post", description="Пост с итогами для канала"),
+                BotCommand(command="channel", description="Статистика канала"),
+                BotCommand(command="top", description="Топы года"),
+            ], scope=BotCommandScopeChat(chat_id=int(admin)))
+        except (TelegramAPIError, ValueError) as error:
+            logging.warning("Меню команд для админа %s не задано: %s", admin, error)
     await start_health_server()
     await dp.start_polling(bot)
 

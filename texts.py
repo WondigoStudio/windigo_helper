@@ -252,3 +252,26 @@ def top_section(kind, channel, summary, year, username=""):
             block("↩️ Кому чаще отвечают", board(summary["top_replies_got"], 5)),
         ]
     return fit(blocks)
+
+
+def post_caption(channel, summary, year, username, bot_username):
+    """Подпись к посту-альбому с итогами для канала. Ссылка на бота в конце остаётся всегда."""
+    facts = []
+    if channel:
+        facts += [f"📝 Постов: <b>{num(channel['posts'])}</b> · ❤️ реакций: <b>{num(channel['total_reactions'])}</b>",
+                  f"🔥 Рекорд серии: <b>{channel['streak'][0]}</b> дн. подряд"]
+    if summary:
+        facts.append(f"💬 В чате: <b>{num(summary['messages'])}</b> сообщ. · {summary['users']} участников")
+    title = f"{escape(cut(channel['name'], 40))} · итоги {year}" if channel else f"Итоги {year}"
+    head = f"🎄 <b>{title}</b>" + ("\n<blockquote>" + "\n".join(facts) + "</blockquote>" if facts else "")
+    blocks = [head]
+    if channel:
+        blocks.append(block("🏆 Лучшие посты", [
+            f"{MEDALS[i]} <b>{p['total']}</b> · {link(p, username, 30, channel['id'])}"
+            for i, p in enumerate(channel["top_posts"][:3])]))
+    if summary:
+        blocks.append(block("💬 Больше всех пишут", board(summary["top_messages"], 3)))
+        blocks.append(block("❤️ Больше всех реакций получили", board(summary["top_total_reactions"], 3)))
+    footer = (f'👤 <b>Твои личные итоги</b>: <a href="https://t.me/{bot_username}?start=me">открыть в боте</a>\n'
+              f"Нажми Start и получишь свою карточку за {year} год ❄️")
+    return fit(blocks, CAPTION_LIMIT - visible(footer) - 2) + "\n\n" + footer
