@@ -207,12 +207,17 @@ def make_router(data, username="", admins=()):
     def user_markup(uid, active):
         return keyboard(USER_SECTIONS, "me", active, f":{uid}")
 
+    async def to_private(message: Message, deep, button_text, text):
+        """В группе кнопки разделов меняли бы одно сообщение у всех, поэтому зовём в личку. True, если мы уже в личке."""
+        if message.chat.type == "private":
+            return True
+        me = await message.bot.me()
+        button = InlineKeyboardButton(text=button_text, url=f"https://t.me/{me.username}?start={deep}")
+        await message.reply(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]))
+        return False
+
     async def personal(message: Message, query=None):
-        if message.chat.type != "private":
-            me = await message.bot.me()
-            button = InlineKeyboardButton(text="Мои итоги", url=f"https://t.me/{me.username}?start=me")
-            await message.reply("Личные итоги покажу в личке, чтобы не засорять чат.",
-                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]))
+        if not await to_private(message, "me", "Мои итоги", "Личные итоги покажу в личке, чтобы не засорять чат."):
             return
         if not data.summary:
             await message.answer("Личные итоги пока не готовы: не загружен экспорт чата.")
@@ -243,15 +248,23 @@ def make_router(data, username="", admins=()):
     async def start_me(message: Message):
         await personal(message)
 
+    @router.message(CommandStart(deep_link=True, magic=F.args == "channel"))
+    async def start_channel(message: Message):
+        await channel(message)
+
+    @router.message(CommandStart(deep_link=True, magic=F.args == "top"))
+    async def start_top(message: Message):
+        await top(message)
+
     @router.message(CommandStart())
     @router.message(Command("help"))
     async def start(message: Message):
-        text = f"Привет! Я собираю итоги {data.year} года.\n\n/itogi: твои личные итоги"
+        text = (f"Привет! Я собираю итоги {data.year} года.\n\n"
+                "/itogi: твои личные итоги\n"
+                "/channel: подробная статистика канала\n"
+                "/top: топы по постам, реакциям и сообщениям")
         if str(message.from_user.id) in admins:
-            text += ("\n\nДля админа:\n"
-                     "/post: пост с итогами для канала (превью и кнопка публикации)\n"
-                     "/channel: подробная статистика канала\n"
-                     "/top: топы по постам, реакциям и сообщениям")
+            text += "\n\nДля админа:\n/post: пост с итогами для канала (превью и кнопка публикации)"
         await message.answer(text)
 
     @router.message(Command("itogi", "итоги"))
@@ -259,7 +272,7 @@ def make_router(data, username="", admins=()):
         await personal(message, command.args)
 
     async def admin_private(message: Message):
-        """/channel, /top и /post: только админ и только в личке (кнопки в группе нажимал бы кто угодно)."""
+        """/post: только админ и только в личке."""
         if str(message.from_user.id) not in admins:
             if message.chat.type == "private":
                 await message.answer("Эта команда только для админа. Свои итоги: /itogi")
@@ -271,7 +284,8 @@ def make_router(data, username="", admins=()):
 
     @router.message(Command("channel", "канал"))
     async def channel(message: Message):
-        if not await admin_private(message):
+        if not await to_private(message, "channel", "Статистика канала",
+                                "Статистику канала покажу в личке, чтобы не засорять чат."):
             return
         if not data.channel:
             await message.answer("Статистика канала пока не готова: не загружен экспорт.")
@@ -284,9 +298,6 @@ def make_router(data, username="", admins=()):
 
     @router.callback_query(F.data.startswith("ch:"))
     async def section(query: CallbackQuery):
-        if str(query.from_user.id) not in admins:
-            await query.answer("Только для админа", show_alert=True)
-            return
         key = query.data[3:]
         if data.channel and key in SECTIONS and isinstance(query.message, Message):
             await switch(query, texts.channel_section(data.channel, key, data.year, username),
@@ -305,7 +316,7 @@ def make_router(data, username="", admins=()):
 
     @router.message(Command("top", "топ"))
     async def top(message: Message):
-        if not await admin_private(message):
+        if not await to_private(message, "top", "Топы года", "Топы покажу в личке, чтобы не засорять чат."):
             return
         available = top_available(data)
         if not available:
@@ -317,9 +328,6 @@ def make_router(data, username="", admins=()):
 
     @router.callback_query(F.data.startswith("top:"))
     async def top_switch(query: CallbackQuery):
-        if str(query.from_user.id) not in admins:
-            await query.answer("Только для админа", show_alert=True)
-            return
         kind = query.data[4:]
         if not isinstance(query.message, Message) or kind not in TOPS:
             await query.answer()
@@ -452,15 +460,16 @@ async def main():
     dp = Dispatcher()
     admins = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
     dp.include_router(make_router(data, os.getenv("CHANNEL_USERNAME", "").lstrip("@"), admins))
-    await bot.set_my_commands([BotCommand(command="itogi", description="Мои итоги года")])
-    for admin in admins:  # админам в меню показываем все команды
+    everyone = [
+        BotCommand(command="itogi", description="Мои итоги года"),
+        BotCommand(command="channel", description="Статистика канала"),
+        BotCommand(command="top", description="Топы года"),
+    ]
+    await bot.set_my_commands(everyone)
+    for admin in admins:  # админам в меню добавляем /post
         try:
-            await bot.set_my_commands([
-                BotCommand(command="itogi", description="Мои итоги года"),
-                BotCommand(command="post", description="Пост с итогами для канала"),
-                BotCommand(command="channel", description="Статистика канала"),
-                BotCommand(command="top", description="Топы года"),
-            ], scope=BotCommandScopeChat(chat_id=int(admin)))
+            await bot.set_my_commands(everyone + [BotCommand(command="post", description="Пост с итогами для канала")],
+                                      scope=BotCommandScopeChat(chat_id=int(admin)))
         except (TelegramAPIError, ValueError) as error:
             logging.warning("Меню команд для админа %s не задано: %s", admin, error)
     await start_health_server()
